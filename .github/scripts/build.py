@@ -21,7 +21,13 @@ import urllib.request
 OWNER = "perry-999-nice"
 REPOSITORY = OWNER + "/jinror-build"
 SOURCE_REPOSITORY = OWNER + "/jinror"
+WORKFLOW_REF = REPOSITORY + "/.github/workflows/build.yml@refs/heads/main"
+EXPECTED_RECIPIENT_SHA256 = "838994b25339451366c8a35f0950724f406b708f5d8e6af124b10d0e781bf364"
 MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024
+MAX_SOURCE_MEMBERS = 200000
+MAX_CAPTURE_BYTES = 4096
+MAX_LOG_BYTES = 64 * 1024 * 1024
+MAX_IPA_BYTES = 1024 * 1024 * 1024
 
 
 class QuietParser(argparse.ArgumentParser):
@@ -88,12 +94,12 @@ def extract_source(archive_path, destination):
     # Validate every member before writing anything. No extract()/extractall(),
     # links, special files, Windows paths, duplicate files, or parent components.
     with tarfile.open(archive_path, "r:gz") as archive:
-        members = archive.getmembers()
-        if not members or len(members) > 200000:
-            raise ValueError("invalid source archive")
+        members = []
         roots = set()
         total = 0
-        for member in members:
+        for member in archive:
+            if len(members) >= MAX_SOURCE_MEMBERS:
+                raise ValueError("invalid source archive")
             path = PurePosixPath(member.name)
             if ("\\" in member.name or ":" in member.name or path.is_absolute()
                     or any(part in ("", ".", "..") for part in member.name.rstrip("/").split("/"))
@@ -103,7 +109,8 @@ def extract_source(archive_path, destination):
             total += member.size
             if total > MAX_SOURCE_BYTES:
                 raise ValueError("expanded source archive is too large")
-        if len(roots) != 1:
+            members.append(member)
+        if not members or len(roots) != 1:
             raise ValueError("source archive must have one root")
         for member in members:
             target = destination.joinpath(*PurePosixPath(member.name).parts)
@@ -120,23 +127,39 @@ def extract_source(archive_path, destination):
         return source
 
 
+def bounded_capture(command, environment, stderr, cwd=None):
+    # Child output goes to disk rather than an unbounded PIPE allocation. Only
+    # the bounded result is read into memory; excess output fails closed.
+    with tempfile.TemporaryFile(dir=environment.get("TMPDIR")) as capture:
+        result = subprocess.run(command, cwd=cwd, env=environment, stdout=capture,
+                                stderr=stderr, check=False)
+        capture.flush()
+        if os.fstat(capture.fileno()).st_size > MAX_CAPTURE_BYTES:
+            raise ValueError("captured output is too large")
+        capture.seek(0)
+        output = capture.read(MAX_CAPTURE_BYTES + 1)
+        if len(output) > MAX_CAPTURE_BYTES:
+            raise ValueError("captured output is too large")
+    return result, output
+
+
 def run_step(name, command, cwd, log, manifest, environment, capture=False):
     print("stage: " + name, flush=True)
     item = {"name": name, "status": "failure"}
     manifest["steps"].append(item)
     log.write("\n== " + name + " ==\n")
     log.flush()
-    result = subprocess.run(command, cwd=cwd, env=environment,
-                            stdout=subprocess.PIPE if capture else log,
-                            stderr=log if capture else subprocess.STDOUT,
-                            check=False)
     if capture:
-        log.write(result.stdout.decode("utf-8", errors="replace"))
+        result, output = bounded_capture(command, environment, log, cwd)
+        log.write(output.decode("utf-8", errors="replace"))
         log.flush()
+    else:
+        result = subprocess.run(command, cwd=cwd, env=environment, stdout=log,
+                                stderr=subprocess.STDOUT, check=False)
     if result.returncode:
         raise subprocess.CalledProcessError(result.returncode, command)
     item["status"] = "success"
-    return result.stdout if capture else None
+    return output if capture else None
 
 
 def run_sample(mode, cwd, log, manifest, environment):
@@ -201,28 +224,79 @@ def run_private(source, log, manifest, environment):
         raise ValueError("IPA was not produced")
 
 
-def regular_bytes(path):
+def regular_bytes(path, max_bytes=MAX_IPA_BYTES):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("artifact must be a standalone regular file")
+    if info.st_size > max_bytes:
+        raise ValueError("artifact is too large")
     # The source process has ended. Refuse symbolic links at the final open too.
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     with os.fdopen(descriptor, "rb") as stream:
         actual = os.fstat(stream.fileno())
-        if (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
+        if ((actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISREG(actual.st_mode) or actual.st_nlink != 1):
             raise ValueError("artifact changed during collection")
-        return stream.read()
+        if actual.st_size > max_bytes:
+            raise ValueError("artifact is too large")
+        data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("artifact is too large")
+        return data
+
+
+def input_fingerprint(path, max_bytes=None):
+    # These checks detect changes to known inputs at the trust boundary. They
+    # are not a sandbox against arbitrary code running as this same runner user.
+    path = Path(path).absolute()
+    if ".." in path.parts:
+        raise ValueError("invalid integrity input")
+    for component in (path, *path.parents):
+        info = component.lstat()
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+            raise ValueError("integrity input must not contain links")
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("integrity input must be a standalone regular file")
+    if max_bytes is not None and info.st_size > max_bytes:
+        raise ValueError("integrity input is too large")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        actual = os.fstat(stream.fileno())
+        if ((actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISREG(actual.st_mode) or actual.st_nlink != 1):
+            raise ValueError("integrity input changed")
+        if max_bytes is not None and actual.st_size > max_bytes:
+            raise ValueError("integrity input is too large")
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = stream.read(1024 * 1024 if max_bytes is None else min(1024 * 1024, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise ValueError("integrity input is too large")
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_inputs(recipient, age, age_fingerprint):
+    if (input_fingerprint(recipient, max_bytes=16384) != EXPECTED_RECIPIENT_SHA256
+            or input_fingerprint(age) != age_fingerprint):
+        raise ValueError("integrity input changed")
 
 
 def make_payload(manifest, log_path, source):
-    files = {"logs/build.log": regular_bytes(log_path)}
+    files = {"logs/build.log": regular_bytes(log_path, max_bytes=MAX_LOG_BYTES)}
     manifest["artifacts"] = []
     if source is not None:
         if source.is_symlink() or (source / "build").is_symlink():
             raise ValueError("artifact parent must not be a link")
         artifact = source / "build/Jinror.ipa"
         if artifact.exists() or artifact.is_symlink():
-            data = regular_bytes(artifact)
+            data = regular_bytes(artifact, max_bytes=MAX_IPA_BYTES)
             files["artifacts/Jinror.ipa"] = data
             manifest["artifacts"].append({"path": "artifacts/Jinror.ipa", "bytes": len(data),
                                           "sha256": hashlib.sha256(data).hexdigest()})
@@ -255,6 +329,10 @@ def parse_arguments(arguments):
     if args.mode == "private" and not re.fullmatch(r"[0-9a-fA-F]{40}", args.source_sha):
         raise ValueError("full source SHA required")
     if (os.environ.get("GITHUB_ACTOR") != OWNER
+            or os.environ.get("GITHUB_TRIGGERING_ACTOR") != OWNER
+            or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or os.environ.get("GITHUB_REF") != "refs/heads/main"
+            or os.environ.get("GITHUB_WORKFLOW_REF") != WORKFLOW_REF
             or os.environ.get("GITHUB_REPOSITORY_OWNER") != OWNER
             or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY):
         raise ValueError("owner-only execution")
@@ -273,14 +351,19 @@ def main(arguments=None):
             os.environ.pop("GH_TOKEN", None)
             os.environ.pop("GITHUB_TOKEN", None)
         github_output = os.environ.get("GITHUB_OUTPUT")
-        recipient = Path(args.recipient_file).resolve(strict=True)
-        if not recipient.is_file() or recipient.stat().st_size > 16384:
+        recipient = Path(args.recipient_file).absolute()
+        if input_fingerprint(recipient, max_bytes=16384) != EXPECTED_RECIPIENT_SHA256:
             raise ValueError("invalid recipient file")
         environment = child_environment()
-        age = os.environ.get("AGE_BIN", "age")
-        version = subprocess.run([age, "--version"], env=environment, capture_output=True, check=True)
-        if version.stdout.strip() != b"v1.4.0":
+        selected_age = shutil.which(os.environ.get("AGE_BIN", "age"), path=environment.get("PATH"))
+        if selected_age is None:
+            raise ValueError("encryption tool unavailable")
+        age = str(Path(selected_age).absolute())
+        age_fingerprint = input_fingerprint(age)
+        version, version_output = bounded_capture([age, "--version"], environment, subprocess.DEVNULL)
+        if version.returncode or version_output.strip() != b"v1.4.0":
             raise ValueError("age v1.4.0 required")
+        verify_inputs(recipient, age, age_fingerprint)
         workspace = Path(args.workspace).absolute()
         workspace.mkdir(parents=True, exist_ok=True)
         if workspace.is_symlink() or any(workspace.iterdir()):
@@ -346,9 +429,11 @@ def main(arguments=None):
         print("stage: encryption", flush=True)
         if output.is_symlink() or not output.is_dir() or any(output.iterdir()):
             raise ValueError("output directory must be empty and regular")
+        verify_inputs(recipient, age, age_fingerprint)
         subprocess.run([age, "--encrypt", "-R", str(recipient), "-o", str(partial), "-"],
                        input=payload, env=environment, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=True)
+        verify_inputs(recipient, age, age_fingerprint)
         if not partial.is_file() or partial.is_symlink() or not partial.stat().st_size:
             raise ValueError("encrypted output unavailable")
         partial.replace(final)

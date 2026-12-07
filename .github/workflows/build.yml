@@ -28,7 +28,13 @@ concurrency:
 
 jobs:
   build:
-    if: ${{ github.actor == github.repository_owner && github.repository == 'perry-999-nice/jinror-build' }}
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' &&
+          github.repository == 'perry-999-nice/jinror-build' &&
+          github.actor == github.repository_owner &&
+          github.triggering_actor == github.repository_owner &&
+          github.ref == 'refs/heads/main' &&
+          github.workflow_ref == 'perry-999-nice/jinror-build/.github/workflows/build.yml@refs/heads/main' }}
     runs-on: macos-15
     timeout-minutes: 150
     env:
@@ -39,6 +45,11 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - name: Test public build safeguards
+        shell: bash
+        run: python3 -B -m unittest discover -s .github/tests -v
 
       - name: Install verified encryption tool
         shell: bash
