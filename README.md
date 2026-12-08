@@ -43,11 +43,15 @@ age --decrypt -i /path/to/local-identity.txt -o payload.tar payload.tar.age
 tar -tf payload.tar
 ```
 
-The archive contains `manifest.json`, `logs/build.log`, and, when produced,
-`artifacts/Jinror.ipa`. No source tree, build scripts, xcresult, cache, or signing
-material is intentionally collected. Detailed logs can contain source diagnostics
-and therefore also remain encrypted. Manifest provenance includes the actual source SHA,
-workflow, run, completed step statuses, and IPA SHA-256 and size. Layout PNG collection is omitted.
+The archive contains `manifest.json`, `logs/build.log`, and, after successful IPA
+verification, `artifacts/Jinror.ipa`. SwiftUI layout PNGs and XCTest diagnostic
+JSON are collected before the selected simulator is erased; a failed test may
+also include its bounded xcresult bundle. All diagnostic content stays inside
+the encrypted archive. No source tree, build scripts, cache, or signing material
+is intentionally collected. Detailed logs and diagnostic bundles may contain
+source excerpts; never upload a decrypted result to this public repository.
+Manifest provenance distinguishes private source, executed public workflow,
+automation checkout, run/attempt, real step outcomes and collected file hashes.
 Plaintext temporary data must be removed before encryption; cleanup or
 encryption failure disables artifact upload. Keep the private age identity
 outside this repository. GitHub still controls the hosted runner; encryption
@@ -71,7 +75,10 @@ versions were not silently changed by this hardening.
 Source member count and expanded size, captured simulator output, and collected
 log/IPA sizes are limited. Oversized input fails rather than being uploaded.
 The limits are 200,000 returned source members and 2 GiB summed source file
-payload, 4 KiB captured output, 64 MiB collected log and 1 GiB IPA. Archive
+payload, normally 4 KiB captured output, 64 MiB collected log and 1 GiB IPA.
+Diagnostic export has separate bounds: 8 MiB JSON, 16 MiB per PNG and 128 MiB
+of PNGs; a failed xcresult has bounded file count, per-file size and a 512 MiB
+combined diagnostic allowance. Total collected payload is capped at 2 GiB. Archive
 parser metadata is not included in the source limits; the GitHub-generated
 archive format remains trusted. These checks do not replace process, disk or
 network isolation and do not bound arbitrary background activity.
@@ -116,6 +123,71 @@ python3 -B .github/scripts/build.py --mode sample-success \
   --recipient-file recipient.txt --workspace /path/to/new-empty-workspace
 ```
 
-The publication file allowlist is exactly `.github/scripts/build.py`,
-`.github/workflows/build.yml`, `.github/tests/test_driver.py`,
-`.github/tests/test_hardening.py`, `README.md`, and `recipient.txt`.
+Only generic automation, its tests, this README and the public recipient belong
+in this repository. Do not add application source, decrypted diagnostics, the
+private identity, or a source credential.
+
+## Independent execution and retained coverage
+
+Start **this repository's** `Encrypted build` workflow manually on reviewed
+`main`. It does not invoke or wait for a private-repository run. A private caller
+of a public reusable workflow still has caller billing and is not an alternative
+to this independent entry point. GitHub's current documentation says standard
+public-repository runners are free; larger runners have different billing.
+This workflow uses the standard Intel `macos-15-intel` runner, matching the
+verified darwin-amd64 age download. Intel host tests and an arm64 iPhoneOS
+cross-compile are distinct: the archive still targets device arm64.
+
+References, checked 2026-12-08:
+
+- [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+- [Reusable workflow runner and billing context](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#how-reusable-workflows-use-runners)
+- [Standard public runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)
+
+The private pipeline's protocol/app tests and native-runtime check originally
+used two parallel macOS jobs, followed by a third IPA job. This driver executes
+them sequentially on one clean runner and privately records each real result.
+The native runtime group is attempted even if the protocol/app group fails;
+native device compilation and packaging require both groups to succeed. There
+is no equivalent independent-job retry: a fresh run repeats the whole sequence.
+The combined timeout is 150 minutes, rather than the original 35/35/90 per-job
+limits. Simulator testing explicitly disables parallel test workers so preview
+collection and erasure address the selected device, rather than depending on
+worker-clone discovery. Host/runtime and device build paths remain separate.
+No cache is shared.
+
+Coverage retained: Swift package tests, Python regressions, iPhone simulator
+XCTest, real FreeRDP pre-connect regression, native preflight/configuration
+checks, checksum-verified native dependency compilation, unsigned iPhoneOS
+archive, IPA packaging and arm64/package validation. Application dependency
+versions and iOS 16.0 deployment minimum come from the exact private source
+commit and are not rewritten by the public driver. Toolchain/SDK versions and
+the actual architecture are recorded in the encrypted log, not assumed from
+the runner label. The driver requires Xcode 16 or newer for its xcresult export
+commands; this is a host-tool requirement and does not raise the app's iOS 16.0
+deployment minimum. Hosted images and Homebrew tools remain mutable inputs.
+
+## Provenance, release compatibility and rollback
+
+Record separately the complete private `source_sha`, public `workflow_sha`,
+`automation_checkout_sha`, public run ID and attempt. Keep the downloaded
+encrypted artifact's GitHub digest and a local SHA-256. After decrypting, verify
+each manifest size/hash and require successful simulator/runtime/archive/package
+and IPA-validation steps before treating a result as a build candidate.
+Configuration lint, Python tests and the two samples are not a real iPhone build.
+
+Historical release helpers in the private repository expect private push runs,
+the old three jobs and plaintext artifacts named `Jinror-iPhone-IPA`,
+`Jinror-UI-layout-previews` or `iPhone-test-diagnostics`. This public workflow has
+event `workflow_dispatch`, job `build` and artifact `encrypted-build`, so those
+helpers do not consume it. Their source/run/hash guards must not be relaxed to
+accept a public run ID. A future release handoff needs separately reviewed
+decryption and provenance validation; this workflow does not publish or modify
+Releases or drafts. Keep private legacy workflows manual to avoid duplicate
+automatic builds; historical branch snapshots retain historical triggers.
+
+To roll back automation, revert the reviewed change as a new commit on `main`,
+then run samples again. Restore private trigger changes only if explicitly
+returning to private-runner billing. Never rerun an old public revision as a
+substitute for the current credential/log safeguards. Recipient rotation is a
+separate action and requires a matching identity and successful decryption test.

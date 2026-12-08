@@ -265,7 +265,7 @@ class HardeningTests(unittest.TestCase):
         with mock.patch.object(self.driver, "MAX_IPA_BYTES", 8, create=True), \
              mock.patch.object(self.driver.os, "open", side_effect=tracked_open):
             with self.assertRaises(ValueError):
-                self.driver.make_payload({}, log, source)
+                self.driver.make_payload({"steps": [{"name": "ipa-verification", "status": "success"}]}, log, source)
         self.assertNotIn(artifact, opened, "oversized IPA was opened before checking its stat size")
 
     def test_growing_log_is_rejected_by_bounded_read(self):
