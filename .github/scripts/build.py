@@ -28,6 +28,19 @@ MAX_SOURCE_MEMBERS = 200000
 MAX_CAPTURE_BYTES = 4096
 MAX_LOG_BYTES = 64 * 1024 * 1024
 MAX_IPA_BYTES = 1024 * 1024 * 1024
+MAX_PREVIEW_BYTES = 16 * 1024 * 1024
+MAX_PREVIEW_TOTAL_BYTES = 128 * 1024 * 1024
+MAX_PREVIEW_FILES = 32
+MAX_JSON_BYTES = 8 * 1024 * 1024
+MAX_XCRESULT_FILE_BYTES = 128 * 1024 * 1024
+MAX_XCRESULT_FILES = 20000
+MAX_DIAGNOSTIC_BYTES = 512 * 1024 * 1024
+MAX_PAYLOAD_BYTES = 2 * 1024 * 1024 * 1024
+PREVIEW_NAMES = frozenset(name + ".png" for name in (
+    "home-portrait", "home-small-landscape", "home-accessibility3", "remote-portrait",
+    "remote-small-landscape", "remote-fullscreen-expanded", "remote-fullscreen-collapsed",
+    "remote-fullscreen-collapsed-mouse", "remote-fullscreen-small", "remote-fullscreen-accessibility3",
+    "certificate-dark-landscape", "certificate-light-landscape", "certificate-accessibility3"))
 
 
 class QuietParser(argparse.ArgumentParser):
@@ -37,6 +50,10 @@ class QuietParser(argparse.ArgumentParser):
 
 class CleanupError(RuntimeError):
     """A privacy cleanup failure forbids packaging or artifact upload."""
+
+
+class CollectionError(CleanupError, ValueError):
+    """Unsafe or excessive diagnostic inputs also forbid artifact upload."""
 
 
 def child_environment():
@@ -127,19 +144,19 @@ def extract_source(archive_path, destination):
         return source
 
 
-def bounded_capture(command, environment, stderr, cwd=None):
+def bounded_capture(command, environment, stderr, cwd=None, max_bytes=MAX_CAPTURE_BYTES):
     # Child output goes to disk rather than an unbounded PIPE allocation. Only
     # the bounded result is read into memory; excess output fails closed.
     with tempfile.TemporaryFile(dir=environment.get("TMPDIR")) as capture:
         result = subprocess.run(command, cwd=cwd, env=environment, stdout=capture,
                                 stderr=stderr, check=False)
         capture.flush()
-        if os.fstat(capture.fileno()).st_size > MAX_CAPTURE_BYTES:
-            raise ValueError("captured output is too large")
+        if os.fstat(capture.fileno()).st_size > max_bytes:
+            raise CollectionError("captured output is too large")
         capture.seek(0)
-        output = capture.read(MAX_CAPTURE_BYTES + 1)
-        if len(output) > MAX_CAPTURE_BYTES:
-            raise ValueError("captured output is too large")
+        output = capture.read(max_bytes + 1)
+        if len(output) > max_bytes:
+            raise CollectionError("captured output is too large")
     return result, output
 
 
@@ -175,56 +192,292 @@ def run_sample(mode, cwd, log, manifest, environment):
     run_step("sample", [sys.executable, "-c", code], cwd, log, manifest, environment)
 
 
+def run_operation(name, action, log, manifest):
+    print("stage: " + name, flush=True)
+    item = {"name": name, "status": "failure"}
+    manifest["steps"].append(item)
+    log.write("\n== " + name + " ==\n")
+    log.flush()
+    result = action()
+    item["status"] = "success"
+    return result
+
+
+def inspect_toolchain(source, log, manifest, environment):
+    toolchain = manifest["toolchain"] = {}
+    commands = (
+        ("system", ["uname", "-s"]), ("architecture", ["uname", "-m"]),
+        ("xcode", ["xcodebuild", "-version"]), ("swift", ["swift", "--version"]),
+        ("python", ["python3", "--version"]),
+        ("iphoneos_sdk", ["xcrun", "--sdk", "iphoneos", "--show-sdk-version"]),
+        ("simulator_sdk", ["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"]),
+    )
+    for name, command in commands:
+        toolchain[name] = run_step("toolchain-" + name, command, source, log, manifest,
+                                   environment, capture=True).decode("utf-8").strip()
+
+    def validate():
+        if toolchain["system"] != "Darwin" or toolchain["architecture"] != "x86_64":
+            raise ValueError("unsupported build host")
+        xcode = re.search(r"\bXcode (\d+)", toolchain["xcode"])
+        # Both xcresulttool forms below are supported by the reviewed Xcode 16
+        # runner. This is a build-host requirement; the app still targets iOS 16.
+        if xcode is None or int(xcode.group(1)) < 16:
+            raise ValueError("Xcode 16 or newer required")
+        for name in ("iphoneos_sdk", "simulator_sdk"):
+            sdk = re.fullmatch(r"(\d+)(?:\.\d+){0,2}", toolchain[name])
+            if sdk is None or int(sdk.group(1)) < 16:
+                raise ValueError("iOS 16 or newer SDK required")
+        if not toolchain["swift"] or not toolchain["python"]:
+            raise ValueError("toolchain version unavailable")
+    run_operation("toolchain-validation", validate, log, manifest)
+
+
+def checked_directory(path, allow_missing=False):
+    path = Path(path).absolute()
+    if ".." in path.parts:
+        raise CollectionError("unsafe diagnostic directory")
+    for component in (path, *path.parents):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            raise
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+            raise CollectionError("diagnostic directory must not contain links")
+    return path
+
+
+def diagnostic_tree(root, file_limit, byte_limit, total_limit):
+    checked_directory(root)
+    files = {}
+    total = 0
+    # Walk explicitly without following directory links, validating before descent.
+    pending = [root]
+    directories = 0
+    while pending:
+        directory = pending.pop()
+        checked_directory(directory)
+        directories += 1
+        if directories > file_limit:
+            raise CollectionError("too many diagnostic directories")
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if (entry.name in {".", ".."}
+                        or re.fullmatch(r"[A-Za-z0-9._~+=-]{1,240}", entry.name) is None
+                        or entry.is_symlink()):
+                    raise CollectionError("unsafe diagnostic member")
+                path = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    checked_directory(path)
+                    pending.append(path)
+                    if directories + len(pending) > file_limit:
+                        raise CollectionError("too many diagnostic directories")
+                    continue
+                if len(files) >= file_limit:
+                    raise CollectionError("too many diagnostic files")
+                try:
+                    data = regular_bytes(path, max_bytes=min(byte_limit, max(0, total_limit - total)))
+                except ValueError as error:
+                    raise CollectionError("unsafe or excessive diagnostic file") from error
+                total += len(data)
+                if total > total_limit:
+                    raise CollectionError("diagnostics are too large")
+                files[path.relative_to(root).as_posix()] = data
+    return files
+
+
+def preview_files(root):
+    files = diagnostic_tree(root, MAX_PREVIEW_FILES, MAX_PREVIEW_BYTES, MAX_PREVIEW_TOTAL_BYTES)
+    for name, data in files.items():
+        if name not in PREVIEW_NAMES or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise CollectionError("unexpected layout preview")
+    return files
+
+
+def collect_previews(source, udid, log, manifest, environment):
+    def collect():
+        raw = run_step("simulator-preview-container", ["xcrun", "simctl", "get_app_container", udid,
+                       "app.jinror.iphone", "data"], source, log, manifest, environment, capture=True)
+        try:
+            container = Path(raw.decode("utf-8").strip())
+        except UnicodeError as error:
+            raise CollectionError("invalid preview container encoding") from error
+        home = Path(environment["HOME"]).resolve()
+        applications = home / "Library/Developer/CoreSimulator/Devices" / udid / "data/Containers/Data/Application"
+        if not container.is_absolute() or container.parent != applications:
+            raise CollectionError("preview container is outside selected simulator")
+        checked_directory(container)
+        files = preview_files(container / "tmp/JinrorLayoutPreviews")
+        if not files:
+            raise FileNotFoundError("no layout previews were produced")
+        output = source / "build/layout-previews"
+        checked_directory(output, allow_missing=True)
+        output.mkdir(parents=True, exist_ok=True)
+        if any(output.iterdir()):
+            raise CollectionError("preview output must be empty")
+        for name, data in files.items():
+            with open(output / name, "xb") as stream:
+                stream.write(data)
+    run_operation("layout-preview-collection", collect, log, manifest)
+
+
+def collect_xctest_summary(source, log, manifest, environment):
+    bundle = source / "build/Tests.xcresult"
+    output = source / "build/test-diagnostics/results.json"
+    manifest["xcresult_summary_available"] = False
+    commands = (
+        ("xcresult-summary", ["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(bundle)]),
+        ("xcresult-legacy-summary", ["xcrun", "xcresulttool", "get", "object", "--legacy", "--path", str(bundle), "--format", "json"]),
+    )
+    for name, command in commands:
+        def export():
+            result, data = bounded_capture(command, environment, log, source, max_bytes=MAX_JSON_BYTES)
+            log.write(data.decode("utf-8", errors="replace"))
+            log.flush()
+            if result.returncode:
+                raise subprocess.CalledProcessError(result.returncode, command)
+            try:
+                summary = json.loads(data.decode("utf-8"))
+            except (UnicodeError, ValueError) as error:
+                raise CollectionError("invalid XCTest summary") from error
+            if not isinstance(summary, dict):
+                raise CollectionError("XCTest summary must be an object")
+            checked_directory(output.parent, allow_missing=True)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with open(output, "xb") as stream:
+                stream.write(data)
+        try:
+            run_operation(name, export, log, manifest)
+            manifest["xcresult_summary_available"] = True
+            break
+        except CollectionError:
+            raise
+        except Exception:
+            traceback.print_exc(file=log)
+
+
 def run_private(source, log, manifest, environment):
     def step(name, command, capture=False):
         return run_step(name, command, source, log, manifest, environment, capture)
 
-    step("dependencies", ["brew", "install", "cmake", "ninja", "xcodegen", "openssl@3", "zlib"])
-    step("swift-tests", ["swift", "test", "--package-path", "Packages/JinrorCore"])
-    step("python-tests", ["python3", "-m", "unittest", "discover", "-s", "scripts/tests", "-v"])
-    (source / "build/native/licenses/NativeThirdPartyNotices").mkdir(parents=True, exist_ok=True)
-    step("project-generation", ["xcodegen", "generate", "--spec", "project.yml"])
-    raw_destination = step("simulator-selection", ["python3", "scripts/select-simulator.py"], capture=True)
-    if len(raw_destination) > 4096:
-        raise ValueError("invalid simulator destination")
-    destination = raw_destination.decode("utf-8").strip()
-    simulator = re.fullmatch(r"platform=iOS Simulator,id=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
-                             r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", destination)
-    if simulator is None:
-        raise ValueError("invalid simulator destination")
-    udid = simulator.group(1)
-    try:
-        step("simulator-tests", ["xcodebuild", "test", "-project", "Jinror.xcodeproj", "-scheme", "Jinror",
-                                 "-destination", destination, "-resultBundlePath", "build/Tests.xcresult",
-                                 "-derivedDataPath", "build/SimulatorDerivedData",
-                                 "CODE_SIGNING_ALLOWED=NO"])
-    finally:
+    protocol_steps = ("swift-tests", "python-tests", "project-generation", "simulator-selection", "simulator-tests")
+    archive_steps = ("native-preflight", "native-configuration", "native-build", "archive-project-generation",
+                     "archive", "package", "ipa-verification")
+    manifest["groups"] = []
+
+    def skip_steps(names):
+        observed = {item["name"] for item in manifest["steps"]}
+        manifest["steps"].extend({"name": name, "status": "skipped"} for name in names if name not in observed)
+
+    def group(name, names, action, skip=False):
+        item = {"name": name, "status": "skipped" if skip else "failure"}
+        manifest["groups"].append(item)
+        if skip:
+            skip_steps(names)
+            return None
         try:
-            step("simulator-shutdown", ["xcrun", "simctl", "shutdown", udid])
-        except BaseException:
-            # A compile failure may leave the device already shut down. Keep
-            # that diagnostic private; successful erase is the cleanup gate.
+            action()
+            item["status"] = "success"
+            return None
+        except CleanupError:
+            raise
+        except Exception as error:
             traceback.print_exc(file=log)
+            return error
+        finally:
+            skip_steps(names)
+
+    def protocol():
+        step("swift-tests", ["swift", "test", "--package-path", "Packages/JinrorCore"])
+        step("python-tests", ["python3", "-m", "unittest", "discover", "-s", "scripts/tests", "-v"])
+        (source / "build/native/licenses/NativeThirdPartyNotices").mkdir(parents=True, exist_ok=True)
+        step("project-generation", ["xcodegen", "generate", "--spec", "project.yml"])
+        destination = step("simulator-selection", ["python3", "scripts/select-simulator.py"], capture=True).decode("utf-8").strip()
+        simulator = re.fullmatch(r"platform=iOS Simulator,id=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+                                 r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", destination)
+        if simulator is None:
+            raise ValueError("invalid simulator destination")
+        udid = simulator.group(1)
         try:
-            step("simulator-erase", ["xcrun", "simctl", "erase", udid])
-        except BaseException as error:
-            raise CleanupError("simulator cleanup failed") from error
-    step("runtime-tests", ["bash", "Native/tests/preconnect-runtime.sh"])
-    step("native-preflight", ["bash", "Native/tests/build-preflight.sh"])
-    step("native-configuration", ["bash", "Native/tests/build-configuration.sh"])
-    step("native-build", ["bash", "scripts/build-native.sh"])
-    step("archive-project-generation", ["xcodegen", "generate", "--spec", "project.yml"])
-    step("archive", ["xcodebuild", "archive", "-project", "Jinror.xcodeproj", "-scheme", "Jinror",
-                     "-configuration", "Release", "-sdk", "iphoneos", "-destination", "generic/platform=iOS",
-                     "-derivedDataPath", "build/ArchiveDerivedData",
-                     "-archivePath", "build/Jinror.xcarchive", "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO"])
-    step("package", ["bash", "scripts/package-ipa.sh"])
-    step("ipa-verification", ["python3", "scripts/verify_ipa.py", "build/Jinror.ipa"])
-    if not (source / "build/Jinror.ipa").is_file():
-        raise ValueError("IPA was not produced")
+            step("simulator-tests", ["xcodebuild", "test", "-project", "Jinror.xcodeproj", "-scheme", "Jinror",
+                                     "-destination", destination, "-resultBundlePath", "build/Tests.xcresult",
+                                     "-derivedDataPath", "build/SimulatorDerivedData",
+                                     "-parallel-testing-enabled", "NO", "-maximum-concurrent-test-simulator-destinations", "1",
+                                     "CODE_SIGNING_ALLOWED=NO"])
+        finally:
+            collection_error = None
+            for collector in (lambda: collect_previews(source, udid, log, manifest, environment),
+                              lambda: collect_xctest_summary(source, log, manifest, environment)):
+                try:
+                    collector()
+                except CollectionError as error:
+                    collection_error = error
+                    traceback.print_exc(file=log)
+                except Exception:
+                    # Missing optional tools/container are diagnostic failures;
+                    # the original compile/test result remains authoritative.
+                    traceback.print_exc(file=log)
+            try:
+                step("simulator-shutdown", ["xcrun", "simctl", "shutdown", udid])
+            except BaseException:
+                traceback.print_exc(file=log)
+            try:
+                step("simulator-erase", ["xcrun", "simctl", "erase", udid])
+            except BaseException as error:
+                raise CleanupError("simulator cleanup failed") from error
+            if collection_error is not None:
+                raise collection_error
+
+    def archive():
+        step("native-preflight", ["bash", "Native/tests/build-preflight.sh"])
+        step("native-configuration", ["bash", "Native/tests/build-configuration.sh"])
+        step("native-build", ["bash", "scripts/build-native.sh"])
+        step("archive-project-generation", ["xcodegen", "generate", "--spec", "project.yml"])
+        step("archive", ["xcodebuild", "archive", "-project", "Jinror.xcodeproj", "-scheme", "Jinror",
+                         "-configuration", "Release", "-sdk", "iphoneos", "-destination", "generic/platform=iOS",
+                         "-derivedDataPath", "build/ArchiveDerivedData", "-archivePath", "build/Jinror.xcarchive",
+                         "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO"])
+        step("package", ["bash", "scripts/package-ipa.sh"])
+        step("ipa-verification", ["python3", "scripts/verify_ipa.py", "build/Jinror.ipa"])
+        if not (source / "build/Jinror.ipa").is_file():
+            raise ValueError("IPA was not produced")
+
+    def prepare_diagnostics():
+        # A reviewed archive can still contain stale generated files. Never
+        # describe those as diagnostics captured from this invocation.
+        checked_directory(source / "build", allow_missing=True)
+        for relative in ("build/layout-previews", "build/test-diagnostics"):
+            path = source / relative
+            checked_directory(path, allow_missing=True)
+            if path.exists() and any(path.iterdir()):
+                raise CollectionError("diagnostic output must be empty")
+        bundle = source / "build/Tests.xcresult"
+        if bundle.exists() or bundle.is_symlink():
+            raise CollectionError("test result bundle must not preexist")
+
+    try:
+        run_operation("diagnostic-preparation", prepare_diagnostics, log, manifest)
+        inspect_toolchain(source, log, manifest, environment)
+        step("dependencies", ["brew", "install", "cmake", "ninja", "xcodegen", "openssl@3", "zlib"])
+    except Exception:
+        group("protocol-and-app-tests", protocol_steps, protocol, skip=True)
+        group("native-runtime", ("runtime-tests",), lambda: None, skip=True)
+        group("iphone-ipa", archive_steps, archive, skip=True)
+        raise
+    protocol_error = group("protocol-and-app-tests", protocol_steps, protocol)
+    runtime_error = group("native-runtime", ("runtime-tests",),
+                          lambda: step("runtime-tests", ["bash", "Native/tests/preconnect-runtime.sh"]))
+    archive_error = group("iphone-ipa", archive_steps, archive, skip=protocol_error is not None or runtime_error is not None)
+    for error in (protocol_error, runtime_error, archive_error):
+        if error is not None:
+            raise error
 
 
 def regular_bytes(path, max_bytes=MAX_IPA_BYTES):
+    checked_directory(path.parent)
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("artifact must be a standalone regular file")
@@ -292,14 +545,40 @@ def make_payload(manifest, log_path, source):
     files = {"logs/build.log": regular_bytes(log_path, max_bytes=MAX_LOG_BYTES)}
     manifest["artifacts"] = []
     if source is not None:
-        if source.is_symlink() or (source / "build").is_symlink():
-            raise ValueError("artifact parent must not be a link")
+        checked_directory(source / "build", allow_missing=True)
         artifact = source / "build/Jinror.ipa"
-        if artifact.exists() or artifact.is_symlink():
+        verified_ipa = any(item.get("name") == "ipa-verification" and item.get("status") == "success"
+                           for item in manifest.get("steps", []))
+        if verified_ipa:
             data = regular_bytes(artifact, max_bytes=MAX_IPA_BYTES)
             files["artifacts/Jinror.ipa"] = data
             manifest["artifacts"].append({"path": "artifacts/Jinror.ipa", "bytes": len(data),
                                           "sha256": hashlib.sha256(data).hexdigest()})
+        previews = source / "build/layout-previews"
+        if previews.exists() or previews.is_symlink():
+            for name, data in preview_files(previews).items():
+                files["diagnostics/layout-previews/" + name] = data
+        summary = source / "build/test-diagnostics/results.json"
+        checked_directory(summary.parent, allow_missing=True)
+        if summary.exists() or summary.is_symlink():
+            data = regular_bytes(summary, max_bytes=MAX_JSON_BYTES)
+            json.loads(data)
+            files["diagnostics/test-diagnostics/results.json"] = data
+        bundle = source / "build/Tests.xcresult"
+        if (manifest.get("status") == "failure" or manifest.get("xcresult_summary_available") is False
+                ) and (bundle.exists() or bundle.is_symlink()):
+            for name, data in diagnostic_tree(bundle, MAX_XCRESULT_FILES,
+                    MAX_XCRESULT_FILE_BYTES, MAX_DIAGNOSTIC_BYTES).items():
+                files["diagnostics/Tests.xcresult/" + name] = data
+        diagnostics = [data for name, data in files.items() if name.startswith("diagnostics/")]
+        if sum(map(len, diagnostics)) > MAX_DIAGNOSTIC_BYTES:
+            raise CollectionError("diagnostics are too large")
+    if len(files) > MAX_XCRESULT_FILES + MAX_PREVIEW_FILES + 3 or sum(map(len, files.values())) > MAX_PAYLOAD_BYTES:
+        raise CollectionError("payload is too large")
+    # A manifest cannot contain its own cryptographic hash. Every collected
+    # input file is recorded; the enclosing age artifact protects the manifest.
+    manifest["files"] = [{"path": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                         for name, data in sorted(files.items())]
     files["manifest.json"] = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w") as archive:
@@ -308,7 +587,10 @@ def make_payload(manifest, log_path, source):
             member.size = len(data)
             member.mode = 0o600
             archive.addfile(member, io.BytesIO(data))
-    return output.getvalue()
+    payload = output.getvalue()
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise CollectionError("payload is too large")
+    return payload
 
 
 def parse_arguments(arguments):
@@ -386,7 +668,8 @@ def main(arguments=None):
             "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
             "workflow": os.environ.get("GITHUB_WORKFLOW"),
             "workflow_ref": os.environ.get("GITHUB_WORKFLOW_REF"),
-            "workflow_sha": os.environ.get("GITHUB_SHA"),
+            "workflow_sha": os.environ.get("GITHUB_WORKFLOW_SHA"),
+            "automation_checkout_sha": os.environ.get("GITHUB_SHA"),
         }
         log_path = scratch / "build.log"
         source = None
@@ -406,6 +689,7 @@ def main(arguments=None):
                     finally:
                         del source_token
                     extracted = scratch / "source"
+                    manifest["source_archive_sha256"] = input_fingerprint(archive, max_bytes=MAX_SOURCE_BYTES)
                     extracted.mkdir()
                     source = extract_source(archive, extracted)
                     archive.unlink()

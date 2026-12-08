@@ -31,7 +31,30 @@ OWNER_ENV = {
     "GITHUB_WORKFLOW": "Encrypted build",
     "GITHUB_WORKFLOW_REF": "perry-999-nice/jinror-build/.github/workflows/build.yml@refs/heads/main",
     "GITHUB_SHA": "a" * 40,
+    "GITHUB_WORKFLOW_SHA": "b" * 40,
 }
+
+MACOS_OUTPUTS = {
+    ("uname", "-s"): b"Darwin\n", ("uname", "-m"): b"x86_64\n",
+    ("xcodebuild", "-version"): b"Xcode 16.4\nBuild version 16F6\n",
+    ("swift", "--version"): b"Apple Swift version 6.1.2\n",
+    ("python3", "--version"): b"Python 3.11.9\n",
+    ("xcrun", "--sdk", "iphoneos", "--show-sdk-version"): b"18.5\n",
+    ("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"): b"18.5\n",
+}
+
+
+def macos_probe(command, options):
+    """Replace only macOS external process boundaries, never driver behavior."""
+    output = MACOS_OUTPUTS.get(tuple(command))
+    if output is not None:
+        options["stdout"].write(output)
+        return subprocess.CompletedProcess(command, 0)
+    if command[:3] == ["xcrun", "simctl", "get_app_container"]:
+        return subprocess.CompletedProcess(command, 1)  # No app-container fixture in these tests.
+    if command[:2] == ["xcrun", "xcresulttool"]:
+        return subprocess.CompletedProcess(command, 1)  # No xcresult fixture in these tests.
+    return None
 
 
 def load_driver():
@@ -272,7 +295,8 @@ class DriverTests(unittest.TestCase):
         (source / "source.swift").write_text("private source")
         log = self.root / "build.log"
         log.write_text("private diagnostics")
-        payload = self.driver.make_payload({"status": "failure"}, log, source)
+        payload = self.driver.make_payload({"status": "success", "steps": [
+            {"name": "ipa-verification", "status": "success"}]}, log, source)
         with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
             self.assertEqual(set(archive.getnames()),
                              {"manifest.json", "logs/build.log", "artifacts/Jinror.ipa"})
@@ -347,7 +371,7 @@ class DriverTests(unittest.TestCase):
         log = self.root / "build.log"
         log.write_text("diagnostics")
         with self.assertRaises(ValueError):
-            self.driver.make_payload({}, log, source)
+            self.driver.make_payload({"steps": [{"name": "ipa-verification", "status": "success"}]}, log, source)
 
     def test_success_sample_captures_canary_and_cannot_write_file_commands(self):
         public_file = self.root / "public-file"
@@ -387,6 +411,9 @@ class DriverTests(unittest.TestCase):
             # macOS tools are unavailable here. Keep the real run_private and
             # run_step argument plumbing; replace only external tool execution.
             invocations.append((list(command), options["cwd"]))
+            probe = macos_probe(command, options)
+            if probe is not None:
+                return probe
             output = ("platform=iOS Simulator,id=" + SIMULATOR_UDID + "\n").encode() if command == [
                 "python3", "scripts/select-simulator.py"] else None
             if output is not None:
@@ -397,7 +424,8 @@ class DriverTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             self.driver.run_private(source, io.StringIO(), {"steps": []}, {})
 
-        xcodebuilds = [(command, cwd) for command, cwd in invocations if command[0] == "xcodebuild"]
+        xcodebuilds = [(command, cwd) for command, cwd in invocations
+                       if command[:2] in (["xcodebuild", "test"], ["xcodebuild", "archive"])]
         self.assertEqual(len(xcodebuilds), 2)
         expected = {"test": "build/SimulatorDerivedData", "archive": "build/ArchiveDerivedData"}
         for command, cwd in xcodebuilds:
@@ -465,6 +493,9 @@ class DriverTests(unittest.TestCase):
 
         def tools(command, **options):
             observed.append(list(command))
+            probe = macos_probe(command, options)
+            if probe is not None:
+                return probe
             if command == ["python3", "scripts/select-simulator.py"]:
                 output = ("platform=iOS Simulator,id=" + SIMULATOR_UDID + "\n").encode()
                 options["stdout"].write(output)
@@ -478,8 +509,11 @@ class DriverTests(unittest.TestCase):
         with mock.patch.object(self.driver.subprocess, "run", side_effect=tools), \
              contextlib.redirect_stdout(public), self.assertRaises(subprocess.CalledProcessError):
             self.driver.run_private(source, log, {"steps": []}, {})
-        self.assertEqual(observed[-2:], [["xcrun", "simctl", "shutdown", SIMULATOR_UDID],
-                                        ["xcrun", "simctl", "erase", SIMULATOR_UDID]])
+        shutdown = observed.index(["xcrun", "simctl", "shutdown", SIMULATOR_UDID])
+        erase = observed.index(["xcrun", "simctl", "erase", SIMULATOR_UDID])
+        runtime = observed.index(["bash", "Native/tests/preconnect-runtime.sh"])
+        self.assertLess(shutdown, erase)
+        self.assertLess(erase, runtime)
         self.assertNotIn("PRIVATE_XCODE_FAILURE_DETAIL", public.getvalue())
         self.assertIn("PRIVATE_XCODE_FAILURE_DETAIL", log.getvalue())
 
@@ -494,6 +528,9 @@ class DriverTests(unittest.TestCase):
 
             def tools(command, **options):
                 observed.append(list(command))
+                probe = macos_probe(command, options)
+                if probe is not None:
+                    return probe
                 if command == ["python3", "scripts/select-simulator.py"]:
                     options["stdout"].write(destination.encode())
                     return subprocess.CompletedProcess(command, 0)
@@ -503,7 +540,8 @@ class DriverTests(unittest.TestCase):
                  mock.patch.object(self.driver.subprocess, "run", side_effect=tools), \
                  contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
                 self.driver.run_private(source, io.StringIO(), {"steps": []}, {})
-            self.assertFalse(any(command[0] in ("xcodebuild", "xcrun") for command in observed),
+            self.assertFalse(any(command[:2] == ["xcodebuild", "test"] or command[:2] == ["xcrun", "simctl"]
+                                 for command in observed),
                              "invalid destination reached a simulator tool")
 
     def test_simulator_erase_gates_upload_and_shutdown_error_keeps_failure_log(self):
@@ -525,6 +563,9 @@ class DriverTests(unittest.TestCase):
                     if command[0] == str(self.age):
                         return real_subprocess_run(command, **options)
                     observed.append(list(command))
+                    probe = macos_probe(command, options)
+                    if probe is not None:
+                        return probe
                     if command == ["python3", "scripts/select-simulator.py"]:
                         options["stdout"].write((
                             "platform=iOS Simulator,id=" + SIMULATOR_UDID + "\n").encode())
