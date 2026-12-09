@@ -39,20 +39,28 @@ class DiagnosticsTests(unittest.TestCase):
             ("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"): b"18.5\n",
             ("python3", "scripts/select-simulator.py"): ("platform=iOS Simulator,id=" + UDID + "\n").encode(),
         }
+        if tuple(command) == ("xcrun", "simctl", "list", "devices", "--json"):
+            return json.dumps({"devices": {"iOS 18.5": [
+                {"name": "iPhone Fixture", "udid": UDID,
+                 "state": getattr(self, "simulator_state", "Booted")},
+            ]}}).encode()
         return values.get(tuple(command), b"")
 
     def execute(self, source, test_failure=False, summary_failure=False, erase_failure=False,
                 failed_command=None, preview_name="certificate-dark-landscape.png",
-                summary_output=None, container_output=None):
+                summary_output=None, container_output=None, simulator_state="Booted",
+                state_payload=None, omit_preview=False, failed_command_returncode=23):
         home = self.root / "home"
         container = home / "Library/Developer/CoreSimulator/Devices" / UDID / "data/Containers/Data/Application/TEST-APP"
         previews = container / "tmp/JinrorLayoutPreviews"
         previews.mkdir(parents=True)
-        (previews / preview_name).write_bytes(PNG)
+        if not omit_preview:
+            (previews / preview_name).write_bytes(PNG)
         unrelated = home / "Library/Developer/CoreSimulator/Devices/OTHER/data/Containers/Data/Application/APP/tmp/JinrorLayoutPreviews"
         unrelated.mkdir(parents=True)
         (unrelated / "certificate-light-landscape.png").write_bytes(b"FOREIGN_DEVICE_PRIVATE")
         observed = []
+        self.simulator_state = simulator_state
         public = io.StringIO()
         log = io.StringIO()
         manifest = {"status": "failure", "steps": []}
@@ -67,6 +75,12 @@ class DiagnosticsTests(unittest.TestCase):
                 (result / "Info.plist").write_bytes(b"synthetic-bundle")
                 (result / "Data/private").write_bytes(b"PRIVATE_XCTEST_DETAIL")
                 status = 17 if test_failure else 0
+            elif command[:5] == ["xcrun", "simctl", "list", "devices", "--json"]:
+                output = state_payload if state_payload is not None else self.platform_output(command)
+            elif command[:4] == ["xcrun", "simctl", "boot", UDID]:
+                self.simulator_state = "Booted"
+            elif command[:4] == ["xcrun", "simctl", "bootstatus", UDID, "-b"]:
+                pass
             elif command[:3] == ["xcrun", "simctl", "get_app_container"]:
                 self.assertEqual(command, ["xcrun", "simctl", "get_app_container", UDID, "app.jinror.iphone", "data"])
                 self.assertTrue(previews.is_dir(), "preview location was queried after erase")
@@ -88,7 +102,7 @@ class DiagnosticsTests(unittest.TestCase):
             elif command == ["bash", "scripts/package-ipa.sh"]:
                 (source / "build/Jinror.ipa").write_bytes(b"verified-fixture")
             if failed_command is not None and command == failed_command:
-                status = 23
+                status = failed_command_returncode
             if options.get("stdout") is not None and output:
                 try:
                     options["stdout"].write(output)
@@ -132,6 +146,123 @@ class DiagnosticsTests(unittest.TestCase):
                     self.assertIn("PRIVATE_EXPORT_ERROR", log.getvalue())
                 finally:
                     self.root = original_root
+
+    def test_shutdown_after_tests_is_booted_before_container_lookup(self):
+        source = self.source()
+        error, _, _, _, commands = self.execute(source, simulator_state="Shutdown")
+        self.assertIsNone(error)
+        state = ["xcrun", "simctl", "list", "devices", "--json"]
+        boot = ["xcrun", "simctl", "boot", UDID]
+        ready = ["xcrun", "simctl", "bootstatus", UDID, "-b"]
+        container = ["xcrun", "simctl", "get_app_container", UDID, "app.jinror.iphone", "data"]
+        self.assertLess(commands.index(state), commands.index(boot))
+        self.assertLess(commands.index(boot), commands.index(ready))
+        self.assertLess(commands.index(ready), commands.index(container))
+
+    def test_already_booted_does_not_restart_selected_simulator(self):
+        source = self.source()
+        error, _, _, _, commands = self.execute(source, simulator_state="Booted")
+        self.assertIsNone(error)
+        self.assertNotIn(["xcrun", "simctl", "boot", UDID], commands)
+        self.assertNotIn(["xcrun", "simctl", "bootstatus", UDID, "-b"], commands)
+
+    def test_large_device_listing_still_selects_only_requested_simulator(self):
+        source = self.source()
+        devices = [
+            {"name": f"Fixture Simulator {index}",
+             "udid": f"00000000-0000-0000-0000-{index:012X}", "state": "Shutdown"}
+            for index in range(120)
+        ]
+        devices.append({"name": "Selected iPhone", "udid": UDID, "state": "Booted"})
+        payload = json.dumps({"devices": {"iOS 18.5": devices}}).encode()
+        self.assertGreater(len(payload), 4096)
+        error, _, _, _, commands = self.execute(source, state_payload=payload)
+        self.assertIsNone(error)
+        self.assertIn(["xcrun", "simctl", "list", "devices", "--json"], commands)
+        self.assertIn(["xcrun", "simctl", "get_app_container", UDID,
+                       "app.jinror.iphone", "data"], commands)
+
+    def test_excessive_device_listing_is_rejected_and_simulator_is_erased(self):
+        source = self.source()
+        devices = [
+            {"name": f"Fixture Simulator {index}",
+             "udid": f"00000000-0000-0000-0000-{index:012X}", "state": "Shutdown"}
+            for index in range(12000)
+        ]
+        devices.append({"name": "Selected iPhone", "udid": UDID, "state": "Booted"})
+        payload = json.dumps({"devices": {"iOS 18.5": devices}}).encode()
+        self.assertGreater(len(payload), 1024 * 1024)
+        error, manifest, _, _, commands = self.execute(source, state_payload=payload)
+        self.assertIsInstance(error, self.driver.CleanupError)
+        self.assertIn(["xcrun", "simctl", "erase", UDID], commands)
+        self.assertNotIn(["xcrun", "simctl", "get_app_container", UDID,
+                          "app.jinror.iphone", "data"], commands)
+
+    def test_already_shutdown_code_marks_cleanup_step_successful(self):
+        source = self.source()
+        error, manifest, _, _, commands = self.execute(
+            source, failed_command=["xcrun", "simctl", "shutdown", UDID],
+            failed_command_returncode=149)
+        self.assertIsNone(error)
+        steps = {item["name"]: item["status"] for item in manifest["steps"]}
+        self.assertEqual(steps["simulator-shutdown"], "success")
+        self.assertEqual(steps["simulator-erase"], "success")
+        self.assertIn(["xcrun", "simctl", "shutdown", UDID], commands)
+
+    def test_failed_boot_readiness_is_recorded_but_erase_remains_mandatory(self):
+        source = self.source()
+        error, manifest, log, public, commands = self.execute(
+            source, simulator_state="Shutdown",
+            failed_command=["xcrun", "simctl", "bootstatus", UDID, "-b"])
+        self.assertIsInstance(error, self.driver.CleanupError)
+        self.assertIn(["xcrun", "simctl", "erase", UDID], commands)
+        self.assertTrue(manifest["preview_collection_failed"])
+        self.assertIn("CalledProcessError", log.getvalue())
+        self.assertNotIn("CalledProcessError", public)
+
+    def test_real_shutdown_failure_is_not_suppressed_after_successful_tests(self):
+        source = self.source()
+        error, _, _, public, commands = self.execute(
+            source, failed_command=["xcrun", "simctl", "shutdown", UDID])
+        self.assertIsInstance(error, subprocess.CalledProcessError)
+        self.assertIn(["xcrun", "simctl", "erase", UDID], commands)
+        self.assertNotIn("CalledProcessError", public)
+
+    def test_missing_or_ambiguous_selected_state_is_rejected_without_wrong_device_lookup(self):
+        for payload in (
+                json.dumps({"devices": {"iOS 18.5": []}}).encode(),
+                json.dumps({"devices": {"iOS 18.5": [
+                    {"udid": UDID, "state": "Booted"},
+                    {"udid": UDID, "state": "Shutdown"},
+                ]}}).encode(),
+                json.dumps({"devices": {"iOS 18.5": [
+                    {"udid": UDID, "state": "Creating"},
+                ]}}).encode(),
+        ):
+            with self.subTest(payload=payload):
+                case = self.root / hashlib.sha256(payload).hexdigest()[:8]
+                case.mkdir()
+                original_root = self.root
+                self.root = case
+                try:
+                    source = self.source()
+                    error, manifest, _, public, commands = self.execute(source, state_payload=payload)
+                    self.assertIsInstance(error, self.driver.CleanupError)
+                    self.assertTrue(manifest["preview_collection_failed"])
+                    self.assertFalse(any(c[:3] == ["xcrun", "simctl", "get_app_container"] for c in commands))
+                    self.assertNotIn("Creating", public)
+                finally:
+                    self.root = original_root
+
+    def test_preview_failure_retains_xcresult_when_tests_and_summary_succeed(self):
+        source = self.source()
+        error, manifest, _, _, _ = self.execute(source, omit_preview=True)
+        self.assertIsNone(error)
+        self.assertTrue(manifest["preview_collection_failed"])
+        self.assertTrue(manifest["xcresult_summary_available"])
+        self.assertEqual(manifest["status"], "success")
+        files = self.payload(manifest, source)
+        self.assertIn("diagnostics/Tests.xcresult/Info.plist", files)
 
     def test_protocol_failure_still_runs_runtime_and_skips_archive_with_real_statuses(self):
         source = self.source()
