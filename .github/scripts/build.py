@@ -26,6 +26,7 @@ EXPECTED_RECIPIENT_SHA256 = "838994b25339451366c8a35f0950724f406b708f5d8e6af124b
 MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024
 MAX_SOURCE_MEMBERS = 200000
 MAX_CAPTURE_BYTES = 4096
+MAX_SIMULATOR_STATE_BYTES = 1024 * 1024
 MAX_LOG_BYTES = 64 * 1024 * 1024
 MAX_IPA_BYTES = 1024 * 1024 * 1024
 MAX_PREVIEW_BYTES = 16 * 1024 * 1024
@@ -160,14 +161,16 @@ def bounded_capture(command, environment, stderr, cwd=None, max_bytes=MAX_CAPTUR
     return result, output
 
 
-def run_step(name, command, cwd, log, manifest, environment, capture=False):
+def run_step(name, command, cwd, log, manifest, environment, capture=False,
+             capture_limit=MAX_CAPTURE_BYTES):
     print("stage: " + name, flush=True)
     item = {"name": name, "status": "failure"}
     manifest["steps"].append(item)
     log.write("\n== " + name + " ==\n")
     log.flush()
     if capture:
-        result, output = bounded_capture(command, environment, log, cwd)
+        result, output = bounded_capture(command, environment, log, cwd,
+                                         max_bytes=capture_limit)
         log.write(output.decode("utf-8", errors="replace"))
         log.flush()
     else:
@@ -297,8 +300,44 @@ def preview_files(root):
     return files
 
 
+def prepare_simulator_for_preview(source, udid, log, manifest, environment):
+    """Ensure only the selected simulator is ready before resolving its app container."""
+    raw = run_step("simulator-state", ["xcrun", "simctl", "list", "devices", "--json"],
+                   source, log, manifest, environment, capture=True,
+                   capture_limit=MAX_SIMULATOR_STATE_BYTES)
+    try:
+        listing = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError) as error:
+        raise CollectionError("invalid simulator state") from error
+    devices_by_runtime = listing.get("devices") if isinstance(listing, dict) else None
+    if not isinstance(devices_by_runtime, dict):
+        raise CollectionError("invalid simulator state")
+    matches = []
+    for devices in devices_by_runtime.values():
+        if not isinstance(devices, list):
+            continue
+        matches.extend(device for device in devices
+                       if isinstance(device, dict) and device.get("udid") == udid)
+    if len(matches) != 1:
+        raise CollectionError("selected simulator state is unavailable")
+    state = matches[0].get("state")
+    if state == "Booted":
+        return
+    if state != "Shutdown":
+        raise CollectionError("selected simulator state is not ready")
+    try:
+        run_step("simulator-boot", ["xcrun", "simctl", "boot", udid],
+                 source, log, manifest, environment)
+        run_step("simulator-bootstatus", ["xcrun", "simctl", "bootstatus", udid, "-b"],
+                 source, log, manifest, environment)
+    except Exception as error:
+        raise CollectionError("selected simulator failed to boot") from error
+
+
 def collect_previews(source, udid, log, manifest, environment):
+    manifest["preview_collection_failed"] = False
     def collect():
+        prepare_simulator_for_preview(source, udid, log, manifest, environment)
         raw = run_step("simulator-preview-container", ["xcrun", "simctl", "get_app_container", udid,
                        "app.jinror.iphone", "data"], source, log, manifest, environment, capture=True)
         try:
@@ -321,7 +360,11 @@ def collect_previews(source, udid, log, manifest, environment):
         for name, data in files.items():
             with open(output / name, "xb") as stream:
                 stream.write(data)
-    run_operation("layout-preview-collection", collect, log, manifest)
+    try:
+        run_operation("layout-preview-collection", collect, log, manifest)
+    except Exception:
+        manifest["preview_collection_failed"] = True
+        raise
 
 
 def collect_xctest_summary(source, log, manifest, environment):
@@ -357,6 +400,40 @@ def collect_xctest_summary(source, log, manifest, environment):
             raise
         except Exception:
             traceback.print_exc(file=log)
+
+
+def shutdown_simulator(source, udid, log, manifest, environment):
+    """Shut down the selected device unless it is already shut down."""
+    state = None
+    try:
+        raw = run_step("simulator-shutdown-state", ["xcrun", "simctl", "list", "devices", "--json"],
+                       source, log, manifest, environment, capture=True,
+                       capture_limit=MAX_SIMULATOR_STATE_BYTES)
+        listing = json.loads(raw.decode("utf-8"))
+        devices_by_runtime = listing.get("devices") if isinstance(listing, dict) else None
+        if not isinstance(devices_by_runtime, dict):
+            raise ValueError("invalid simulator state")
+        matches = []
+        for devices in devices_by_runtime.values():
+            if isinstance(devices, list):
+                matches.extend(device for device in devices
+                               if isinstance(device, dict) and device.get("udid") == udid)
+        if len(matches) == 1:
+            state = matches[0].get("state")
+    except Exception:
+        traceback.print_exc(file=log)
+    if state != "Shutdown":
+        try:
+            run_step("simulator-shutdown", ["xcrun", "simctl", "shutdown", udid],
+                     source, log, manifest, environment)
+        except subprocess.CalledProcessError as error:
+            # A concurrent shutdown is the one idempotent CoreSimulator result.
+            if error.returncode != 149:
+                raise
+            for item in reversed(manifest["steps"]):
+                if item["name"] == "simulator-shutdown":
+                    item["status"] = "success"
+                    break
 
 
 def run_private(source, log, manifest, environment):
@@ -408,6 +485,7 @@ def run_private(source, log, manifest, environment):
                                      "-parallel-testing-enabled", "NO", "-maximum-concurrent-test-simulator-destinations", "1",
                                      "CODE_SIGNING_ALLOWED=NO"])
         finally:
+            test_error = sys.exc_info()[1]
             collection_error = None
             for collector in (lambda: collect_previews(source, udid, log, manifest, environment),
                               lambda: collect_xctest_summary(source, log, manifest, environment)):
@@ -421,14 +499,19 @@ def run_private(source, log, manifest, environment):
                     # the original compile/test result remains authoritative.
                     traceback.print_exc(file=log)
             try:
-                step("simulator-shutdown", ["xcrun", "simctl", "shutdown", udid])
-            except BaseException:
+                shutdown_simulator(source, udid, log, manifest, environment)
+            except BaseException as error:
                 traceback.print_exc(file=log)
+                shutdown_error = error
+            else:
+                shutdown_error = None
             try:
                 step("simulator-erase", ["xcrun", "simctl", "erase", udid])
             except BaseException as error:
                 raise CleanupError("simulator cleanup failed") from error
-            if collection_error is not None:
+            if test_error is None and shutdown_error is not None:
+                raise shutdown_error
+            if collection_error is not None and test_error is None:
                 raise collection_error
 
     def archive():
@@ -566,6 +649,7 @@ def make_payload(manifest, log_path, source):
             files["diagnostics/test-diagnostics/results.json"] = data
         bundle = source / "build/Tests.xcresult"
         if (manifest.get("status") == "failure" or manifest.get("xcresult_summary_available") is False
+                or manifest.get("preview_collection_failed") is True
                 ) and (bundle.exists() or bundle.is_symlink()):
             for name, data in diagnostic_tree(bundle, MAX_XCRESULT_FILES,
                     MAX_XCRESULT_FILE_BYTES, MAX_DIAGNOSTIC_BYTES).items():

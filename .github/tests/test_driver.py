@@ -50,6 +50,11 @@ def macos_probe(command, options):
     if output is not None:
         options["stdout"].write(output)
         return subprocess.CompletedProcess(command, 0)
+    if command == ["xcrun", "simctl", "list", "devices", "--json"]:
+        options["stdout"].write(("{\"devices\":{\"iOS 18.5\":["
+                                  "{\"udid\":\"" + SIMULATOR_UDID + "\",\"state\":\"Booted\"}"
+                                  "]}}\n").encode())
+        return subprocess.CompletedProcess(command, 0)
     if command[:3] == ["xcrun", "simctl", "get_app_container"]:
         return subprocess.CompletedProcess(command, 1)  # No app-container fixture in these tests.
     if command[:2] == ["xcrun", "xcresulttool"]:
