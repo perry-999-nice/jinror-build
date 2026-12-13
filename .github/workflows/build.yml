@@ -18,6 +18,14 @@ on:
         type: string
         default: ''
         required: false
+      test_suite:
+        description: Private mode only. Reachability runs UI diagnostics without producing an IPA.
+        type: choice
+        options:
+          - standard
+          - reachability
+        default: standard
+        required: false
 
 permissions:
   contents: read

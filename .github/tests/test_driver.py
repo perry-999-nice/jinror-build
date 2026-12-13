@@ -432,6 +432,7 @@ class DriverTests(unittest.TestCase):
         xcodebuilds = [(command, cwd) for command, cwd in invocations
                        if command[:2] in (["xcodebuild", "test"], ["xcodebuild", "archive"])]
         self.assertEqual(len(xcodebuilds), 2)
+        self.assertEqual([cmd[cmd.index("-scheme") + 1] for cmd, _ in xcodebuilds], ["Jinror", "Jinror"])
         expected = {"test": "build/SimulatorDerivedData", "archive": "build/ArchiveDerivedData"}
         for command, cwd in xcodebuilds:
             with self.subTest(action=command[1]):
@@ -440,6 +441,130 @@ class DriverTests(unittest.TestCase):
                 path = command[command.index("-derivedDataPath") + 1]
                 self.assertEqual(path, expected[command[1]])
                 self.assertTrue((cwd / path).resolve().is_relative_to(source.resolve()))
+
+    def test_private_suite_choice(self):
+        event = self.root / "event.json"
+        arguments = self.arguments("private", ("--event-file", str(event)))
+        with mock.patch.object(self.driver.os, "environ", self.env):
+            inputs = {"source_sha": "f" * 40}
+            event.write_text(json.dumps({"inputs": inputs}))
+            self.assertEqual(self.driver.parse_arguments(arguments).test_suite, "standard")
+            inputs["test_suite"] = "reachability"
+            event.write_text(json.dumps({"inputs": inputs}))
+            self.assertEqual(self.driver.parse_arguments(arguments).test_suite, "reachability")
+            with self.assertRaises(ValueError):
+                self.driver.parse_arguments(self.arguments("sample-success", ("--event-file", str(event))))
+            inputs["test_suite"] = "unexpected"
+            event.write_text(json.dumps({"inputs": inputs}))
+            with self.assertRaises(ValueError):
+                self.driver.parse_arguments(arguments)
+
+    def test_reachability_dispatch_marks_failure_and_publishes_only_encrypted_evidence(self):
+        event = self.root / "event.json"
+        event.write_text(json.dumps({"inputs": {"source_sha": "f" * 40, "test_suite": "reachability"}}))
+        output = self.root / "output.txt"
+        env = {**self.env, "GITHUB_OUTPUT": str(output), "JINROR_SOURCE_READ_TOKEN": "fixture"}
+
+        def source_fixture(sha, token, destination):
+            with tarfile.open(destination, "w:gz") as archive:
+                archive.addfile(tarfile.TarInfo("fixture-root/fixture"))
+
+        def private_failure(source, log, manifest, environment):
+            bundle = source / "build/Tests.xcresult"
+            bundle.mkdir(parents=True)
+            (bundle / "Info.plist").write_bytes(b"fixture")
+            raise ValueError(CANARY)
+
+        public = io.StringIO()
+        with mock.patch.object(self.driver.os, "environ", env), \
+             mock.patch.object(self.driver, "download_source", side_effect=source_fixture), \
+             mock.patch.object(self.driver, "run_private", side_effect=private_failure), \
+             contextlib.redirect_stdout(public), contextlib.redirect_stderr(public):
+            result = self.driver.main(self.arguments("private", ("--event-file", str(event))))
+        self.assertEqual(result, 1)
+        self.assertNotIn(CANARY, public.getvalue())
+        self.assertEqual(output.read_text(), "payload_ready=true\n")
+        payload = self.unpack()
+        manifest = json.loads(payload["manifest.json"])
+        self.assertEqual(manifest["test_suite"], "reachability")
+        self.assertEqual(manifest["status"], "failure")
+        self.assertIn(CANARY.encode(), payload["logs/build.log"])
+        self.assertIn("diagnostics/Tests.xcresult/Info.plist", payload)
+
+    def exercise_reachability(self, *, status=0, count=5, skip=0, ipad=True, summary=True):
+        source = self.root / "source"
+        source.mkdir()
+        calls = []
+        manifest = {"steps": [], "test_suite": "reachability"}
+        stats = {"totalTestCount": count, "passedTests": count - skip, "skippedTests": skip,
+                 "failedTests": 0, "expectedFailures": 0, "result": "Passed"}
+
+        def external(command, **options):
+            calls.append(command)
+            if command == ["xcrun", "simctl", "list", "devices", "available", "--json"]:
+                devices = [{"name": "iPhone 16", "isAvailable": True, "udid": "wrong-family"}]
+                if ipad:
+                    devices.append({"name": "iPad Pro", "isAvailable": True, "udid": SIMULATOR_UDID})
+                listing = {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-18-5": devices}}
+                options["stdout"].write(json.dumps(listing).encode())
+            elif command[:2] == ["xcodebuild", "test"]:
+                bundle = source / command[command.index("-resultBundlePath") + 1]
+                bundle.mkdir()
+                (bundle / "Info.plist").write_bytes(b"fixture")
+                return subprocess.CompletedProcess(command, status)
+            elif command[:5] == ["xcrun", "xcresulttool", "get", "test-results", "summary"] and summary:
+                options["stdout"].write(json.dumps(stats).encode())
+            else:
+                return macos_probe(command, options) or subprocess.CompletedProcess(command, 0)
+            return subprocess.CompletedProcess(command, 0)
+
+        with mock.patch.object(self.driver.subprocess, "run", side_effect=external), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                self.driver.run_private(source, io.StringIO(), manifest, {})
+                manifest["status"] = "success"
+            except (ValueError, subprocess.CalledProcessError) as error:
+                manifest["status"] = "failure"
+                if status:
+                    self.assertIsInstance(error, subprocess.CalledProcessError)
+                    self.assertEqual(error.returncode, status)
+        expected = ipad and not status and summary and count == 5 and not skip
+        self.assertEqual(manifest["status"], "success" if expected else "failure")
+        self.assertFalse(any(cmd[:2] == ["xcodebuild", "archive"] for cmd in calls))
+        self.assertNotIn(["python3", "scripts/select-simulator.py"], calls)
+        tests = [cmd for cmd in calls if cmd[:2] == ["xcodebuild", "test"]]
+        if not ipad:
+            self.assertFalse(tests)
+            return
+        self.assertEqual(len(tests), 1)
+        command = tests[0]
+        self.assertEqual(command[command.index("-scheme") + 1], "JinrorReachabilityUI")
+        self.assertEqual(command[command.index("-destination") + 1], "platform=iOS Simulator,id=" + SIMULATOR_UDID)
+        self.assertIn(["xcrun", "simctl", "erase", SIMULATOR_UDID], calls)
+        self.assertTrue(all(group["status"] == "skipped" for group in manifest["groups"]
+                            if group["name"] in ("native-runtime", "iphone-ipa")))
+        log = self.root / "build.log"
+        log.write_text("test log")
+        with tarfile.open(fileobj=io.BytesIO(self.driver.make_payload(manifest, log, source))) as payload:
+            self.assertIn("diagnostics/Tests.xcresult/Info.plist", payload.getnames())
+            self.assertNotIn("artifacts/Jinror.ipa", payload.getnames())
+
+    def test_reachability_keeps_success_evidence(self):
+        self.exercise_reachability()
+
+    def test_reachability_keeps_failure_code_and_evidence(self):
+        self.exercise_reachability(status=65)
+
+    def test_reachability_rejects_empty_run(self):
+        self.exercise_reachability(count=0)
+
+    def test_reachability_rejects_skip(self):
+        self.exercise_reachability(skip=1)
+
+    def test_reachability_rejects_missing_summary(self):
+        self.exercise_reachability(summary=False)
+
+    def test_reachability_never_falls_back_to_phone(self):
+        self.exercise_reachability(ipad=False)
 
     def assert_isolated_temporary_environment(self, mode):
         self.require_driver()
