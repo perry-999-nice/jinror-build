@@ -436,11 +436,43 @@ def shutdown_simulator(source, udid, log, manifest, environment):
                     break
 
 
+def select_ipad(source, log, manifest, environment):
+    raw = run_step("simulator-list", ["xcrun", "simctl", "list", "devices", "available", "--json"],
+                   source, log, manifest, environment, capture=True, capture_limit=MAX_SIMULATOR_STATE_BYTES)
+    candidates = []
+    for runtime, devices in json.loads(raw)["devices"].items():
+        match = re.search(r"\.iOS-(\d+(?:-\d+)*)$", runtime)
+        if not match:
+            continue
+        version = tuple(map(int, match.group(1).split("-")))
+        for device in devices:
+            if version >= (16,) and device.get("isAvailable") is True and device.get("name", "").startswith("iPad"):
+                candidates.append((version, device["udid"]))
+    if not candidates:
+        raise ValueError("an available iPad simulator on iOS 16 or newer is required")
+    return "platform=iOS Simulator,id=" + max(candidates)[1]
+
+
+def verify_ui_summary(source, manifest):
+    if not manifest.get("xcresult_summary_available"):
+        raise ValueError("missing UI test summary")
+    summary = json.loads(regular_bytes(source / "build/test-diagnostics/results.json", max_bytes=MAX_JSON_BYTES))
+    expected = {"totalTestCount": 5, "passedTests": 5, "failedTests": 0, "skippedTests": 0, "expectedFailures": 0}
+    if summary.get("result") != "Passed" or any(type(summary.get(k)) is not int or summary[k] != v
+                                               for k, v in expected.items()):
+        raise ValueError("expected exactly five passing UI tests")
+    if not (source / "build/Tests.xcresult/Info.plist").is_file():
+        raise ValueError("missing UI test bundle")
+
+
 def run_private(source, log, manifest, environment):
     def step(name, command, capture=False):
         return run_step(name, command, source, log, manifest, environment, capture)
 
+    diagnostic = manifest.get("test_suite") == "reachability"
     protocol_steps = ("swift-tests", "python-tests", "project-generation", "simulator-selection", "simulator-tests")
+    if diagnostic:
+        protocol_steps += ("verify-ui-summary",)
     archive_steps = ("native-preflight", "native-configuration", "native-build", "archive-project-generation",
                      "archive", "package", "ipa-verification")
     manifest["groups"] = []
@@ -468,18 +500,24 @@ def run_private(source, log, manifest, environment):
             skip_steps(names)
 
     def protocol():
-        step("swift-tests", ["swift", "test", "--package-path", "Packages/JinrorCore"])
-        step("python-tests", ["python3", "-m", "unittest", "discover", "-s", "scripts/tests", "-v"])
+        if not diagnostic:
+            step("swift-tests", ["swift", "test", "--package-path", "Packages/JinrorCore"])
+            step("python-tests", ["python3", "-m", "unittest", "discover", "-s", "scripts/tests", "-v"])
         (source / "build/native/licenses/NativeThirdPartyNotices").mkdir(parents=True, exist_ok=True)
         step("project-generation", ["xcodegen", "generate", "--spec", "project.yml"])
-        destination = step("simulator-selection", ["python3", "scripts/select-simulator.py"], capture=True).decode("utf-8").strip()
+        if diagnostic:
+            destination = run_operation("simulator-selection", lambda: select_ipad(source, log, manifest, environment),
+                                        log, manifest)
+        else:
+            destination = step("simulator-selection", ["python3", "scripts/select-simulator.py"], capture=True).decode("utf-8").strip()
         simulator = re.fullmatch(r"platform=iOS Simulator,id=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
                                  r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", destination)
         if simulator is None:
             raise ValueError("invalid simulator destination")
         udid = simulator.group(1)
         try:
-            step("simulator-tests", ["xcodebuild", "test", "-project", "Jinror.xcodeproj", "-scheme", "Jinror",
+            scheme = "JinrorReachabilityUI" if diagnostic else "Jinror"
+            step("simulator-tests", ["xcodebuild", "test", "-project", "Jinror.xcodeproj", "-scheme", scheme,
                                      "-destination", destination, "-resultBundlePath", "build/Tests.xcresult",
                                      "-derivedDataPath", "build/SimulatorDerivedData",
                                      "-parallel-testing-enabled", "NO", "-maximum-concurrent-test-simulator-destinations", "1",
@@ -487,8 +525,11 @@ def run_private(source, log, manifest, environment):
         finally:
             test_error = sys.exc_info()[1]
             collection_error = None
-            for collector in (lambda: collect_previews(source, udid, log, manifest, environment),
-                              lambda: collect_xctest_summary(source, log, manifest, environment)):
+            collectors = []
+            if not diagnostic:
+                collectors.append(lambda: collect_previews(source, udid, log, manifest, environment))
+            collectors.append(lambda: collect_xctest_summary(source, log, manifest, environment))
+            for collector in collectors:
                 try:
                     collector()
                 except CollectionError as error:
@@ -513,6 +554,8 @@ def run_private(source, log, manifest, environment):
                 raise shutdown_error
             if collection_error is not None and test_error is None:
                 raise collection_error
+        if diagnostic:
+            run_operation("verify-ui-summary", lambda: verify_ui_summary(source, manifest), log, manifest)
 
     def archive():
         step("native-preflight", ["bash", "Native/tests/build-preflight.sh"])
@@ -541,19 +584,21 @@ def run_private(source, log, manifest, environment):
         if bundle.exists() or bundle.is_symlink():
             raise CollectionError("test result bundle must not preexist")
 
+    protocol_name = "ui-diagnostics" if diagnostic else "protocol-and-app-tests"
     try:
         run_operation("diagnostic-preparation", prepare_diagnostics, log, manifest)
         inspect_toolchain(source, log, manifest, environment)
         step("dependencies", ["brew", "install", "cmake", "ninja", "xcodegen", "openssl@3", "zlib"])
     except Exception:
-        group("protocol-and-app-tests", protocol_steps, protocol, skip=True)
+        group(protocol_name, protocol_steps, protocol, skip=True)
         group("native-runtime", ("runtime-tests",), lambda: None, skip=True)
         group("iphone-ipa", archive_steps, archive, skip=True)
         raise
-    protocol_error = group("protocol-and-app-tests", protocol_steps, protocol)
+    protocol_error = group(protocol_name, protocol_steps, protocol)
     runtime_error = group("native-runtime", ("runtime-tests",),
-                          lambda: step("runtime-tests", ["bash", "Native/tests/preconnect-runtime.sh"]))
-    archive_error = group("iphone-ipa", archive_steps, archive, skip=protocol_error is not None or runtime_error is not None)
+                          lambda: step("runtime-tests", ["bash", "Native/tests/preconnect-runtime.sh"]), skip=diagnostic)
+    archive_error = group("iphone-ipa", archive_steps, archive,
+                          skip=diagnostic or protocol_error is not None or runtime_error is not None)
     for error in (protocol_error, runtime_error, archive_error):
         if error is not None:
             raise error
@@ -648,7 +693,8 @@ def make_payload(manifest, log_path, source):
             json.loads(data)
             files["diagnostics/test-diagnostics/results.json"] = data
         bundle = source / "build/Tests.xcresult"
-        if (manifest.get("status") == "failure" or manifest.get("xcresult_summary_available") is False
+        if (manifest.get("test_suite") == "reachability" or manifest.get("status") == "failure"
+                or manifest.get("xcresult_summary_available") is False
                 or manifest.get("preview_collection_failed") is True
                 ) and (bundle.exists() or bundle.is_symlink()):
             for name, data in diagnostic_tree(bundle, MAX_XCRESULT_FILES,
@@ -685,11 +731,16 @@ def parse_arguments(arguments):
     parser.add_argument("--recipient-file", required=True)
     parser.add_argument("--workspace", required=True)
     args = parser.parse_args(arguments)
+    args.test_suite = "standard"
     if args.event_file:
         if args.source_sha:
             raise ValueError("source SHA supplied twice")
         with open(args.event_file, encoding="utf-8") as event:
-            args.source_sha = json.load(event).get("inputs", {}).get("source_sha", "")
+            inputs = json.load(event).get("inputs", {})
+            args.source_sha = inputs.get("source_sha", "")
+            args.test_suite = inputs.get("test_suite", "standard")
+    if args.test_suite != "standard" and (args.mode != "private" or args.test_suite != "reachability"):
+        raise ValueError("invalid test suite")
     if args.mode not in {"sample-success", "sample-failure", "private"}:
         raise ValueError("invalid mode")
     if args.mode == "private" and not re.fullmatch(r"[0-9a-fA-F]{40}", args.source_sha):
@@ -756,6 +807,8 @@ def main(arguments=None):
             "automation_checkout_sha": os.environ.get("GITHUB_SHA"),
         }
         log_path = scratch / "build.log"
+        if args.test_suite == "reachability":
+            manifest["test_suite"] = args.test_suite
         source = None
         with open(log_path, "w", encoding="utf-8", errors="replace") as log:
             try:
