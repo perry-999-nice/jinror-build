@@ -437,6 +437,10 @@ def shutdown_simulator(source, udid, log, manifest, environment):
 
 
 def select_ipad(source, log, manifest, environment):
+    sdk = manifest.get("toolchain", {}).get("simulator_sdk", "")
+    if not isinstance(sdk, str) or not re.fullmatch(r"\d+(?:\.\d+){0,2}", sdk):
+        raise ValueError("selected simulator SDK is unavailable")
+    sdk_version = tuple(map(int, sdk.split(".")))
     raw = run_step("simulator-list", ["xcrun", "simctl", "list", "devices", "available", "--json"],
                    source, log, manifest, environment, capture=True, capture_limit=MAX_SIMULATOR_STATE_BYTES)
     candidates = []
@@ -446,11 +450,34 @@ def select_ipad(source, log, manifest, environment):
             continue
         version = tuple(map(int, match.group(1).split("-")))
         for device in devices:
-            if version >= (16,) and device.get("isAvailable") is True and device.get("name", "").startswith("iPad"):
+            if version == sdk_version and version >= (16,) and device.get("isAvailable") is True and device.get("name", "").startswith("iPad"):
                 candidates.append((version, device["udid"]))
     if not candidates:
-        raise ValueError("an available iPad simulator on iOS 16 or newer is required")
+        raise ValueError("an available iPad simulator matching the selected SDK is required")
     return "platform=iOS Simulator,id=" + max(candidates)[1]
+
+
+def prepare_simulator_for_ui_tests(source, udid, log, manifest, environment):
+    """Boot and wait for the selected UI-test destination before one test run."""
+    raw = run_step("simulator-test-state", ["xcrun", "simctl", "list", "devices", "--json"],
+                   source, log, manifest, environment, capture=True,
+                   capture_limit=MAX_SIMULATOR_STATE_BYTES)
+    listing = json.loads(raw.decode("utf-8"))
+    devices_by_runtime = listing.get("devices") if isinstance(listing, dict) else None
+    if not isinstance(devices_by_runtime, dict):
+        raise ValueError("invalid UI-test simulator state")
+    matches = []
+    for devices in devices_by_runtime.values():
+        if isinstance(devices, list):
+            matches.extend(device for device in devices
+                           if isinstance(device, dict) and device.get("udid") == udid)
+    if len(matches) != 1 or matches[0].get("state") not in ("Shutdown", "Booted"):
+        raise ValueError("selected UI-test simulator state is unavailable")
+    if matches[0]["state"] == "Shutdown":
+        run_step("simulator-test-boot", ["xcrun", "simctl", "boot", udid],
+                 source, log, manifest, environment)
+    run_step("simulator-test-bootstatus", ["xcrun", "simctl", "bootstatus", udid, "-b"],
+             source, log, manifest, environment)
 
 
 def verify_ui_summary(source, manifest):
@@ -516,6 +543,8 @@ def run_private(source, log, manifest, environment):
             raise ValueError("invalid simulator destination")
         udid = simulator.group(1)
         try:
+            if diagnostic:
+                prepare_simulator_for_ui_tests(source, udid, log, manifest, environment)
             scheme = "JinrorReachabilityUI" if diagnostic else "Jinror"
             step("simulator-tests", ["xcodebuild", "test", "-project", "Jinror.xcodeproj", "-scheme", scheme,
                                      "-destination", destination, "-resultBundlePath", "build/Tests.xcresult",
